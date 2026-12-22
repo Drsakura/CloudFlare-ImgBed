@@ -31,6 +31,10 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          # Must not persist the default GITHUB_TOKEN in the git config: its auth
+          # header would take precedence over the UPSTREAM_SYNC_TOKEN URL that the
+          # sync action sets for `git push`, and the push would be rejected again.
+          persist-credentials: false
 
       - name: Check breaking update policy
         id: breaking_guard
