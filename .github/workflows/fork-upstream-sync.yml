@@ -1,0 +1,124 @@
+name: Upstream Sync (fork)
+
+# Fork-only upstream sync. Upstream's own .github/workflows/sync-upstream.yml is kept
+# byte-for-byte identical to upstream so that the daily merge never conflicts on it;
+# this file is the one that actually runs in this fork. It follows the same native
+# `git merge` flow as upstream's, with the three differences a fork needs:
+#
+#   1. It pushes with the UPSTREAM_SYNC_TOKEN secret. The built-in GITHUB_TOKEN is a
+#      GitHub App token and is refused when a merge updates files under
+#      .github/workflows/, which upstream does regularly.
+#   2. The checkout does not persist GITHUB_TOKEN; otherwise its auth header would be
+#      used for `git push` instead of the token above.
+#   3. It does not dispatch deploy-worker.yml: a push authenticated with a personal
+#      access token already fires the push-triggered workflows by itself.
+#
+# Upstream's own "Upstream Sync" workflow is disabled in this fork's Actions settings.
+
+permissions:
+  contents: read
+  issues: write
+
+on:
+  schedule:
+    - cron: "0 0 * * *" # every day
+  workflow_dispatch:
+    inputs:
+      confirm_breaking_update:
+        description: "I have reviewed any compatibility update notice and agree to apply it if present / 我已阅读可能存在的兼容性更新公告，并同意在有此类更新时应用"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: upstream-sync-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync_latest_from_upstream:
+    name: Sync latest commits from upstream repo
+    runs-on: ubuntu-latest
+    if: ${{ github.event.repository.fork }}
+
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check breaking update policy
+        id: breaking_guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: MarSeventh/CloudFlare-ImgBed
+          UPSTREAM_BRANCH: main
+          ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
+        run: bash .github/breaking-updates/scripts/breaking-update-guard.sh check
+
+      - name: Sync upstream changes
+        id: sync
+        if: steps.breaking_guard.outputs.blocked != 'true'
+        shell: bash
+        env:
+          UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Merge only the revision fetched and checked by the breaking update guard.
+          upstream_ref=refs/remotes/cloudflare-imgbed-upstream/main
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "Fork is already up to date."
+            exit 0
+          fi
+
+          if [ -z "${UPSTREAM_SYNC_TOKEN:-}" ]; then
+            echo "::error::UPSTREAM_SYNC_TOKEN secret is missing. Add a personal access token that can update workflow files (fine-grained: Contents and Workflows read/write on this repository; classic: repo + workflow)."
+            exit 1
+          fi
+
+          git config user.name "GH Action - Upstream Sync"
+          git config user.email "action@github.com"
+          git log --oneline "HEAD..$upstream_ref"
+
+          if ! git merge --no-edit "$upstream_ref"; then
+            echo "::error::Upstream merge failed. Check the Git output above and resolve any conflicts before retrying."
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Authenticate the push with the token through an extra header, so the token
+          # never appears in the remote URL or in Git's error messages.
+          auth="$(printf 'x-access-token:%s' "$UPSTREAM_SYNC_TOKEN" | base64 -w0)"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+            push origin HEAD:main
+
+      - name: Complete breaking update notices
+        if: steps.sync.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
+
+      - name: Sync failure guidance
+        if: failure() && steps.sync.outcome == 'failure'
+        run: |
+          {
+            echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
+            echo
+            echo "上游同步步骤未能完成。常见原因："
+            echo
+            echo "- \`UPSTREAM_SYNC_TOKEN\` 密钥缺失、已过期，或无权更新 workflow 文件（细粒度令牌：本仓库 Contents 与 Workflows 读写；经典令牌：repo + workflow）。"
+            echo "- 与上游存在合并冲突（例如本 Fork 改过上游也会改的文件）。"
+            echo
+            echo "The upstream synchronization step could not be completed. Common causes:"
+            echo
+            echo "- The \`UPSTREAM_SYNC_TOKEN\` secret is missing, expired, or cannot update workflow files (fine-grained: Contents and Workflows read/write on this repository; classic: repo + workflow)."
+            echo "- There is a merge conflict with upstream (for example, the fork edited a file upstream also edits)."
+            echo
+            echo "请先看上面的 Git 输出确认原因；若是冲突，需要在本地合并并提交后再重跑本工作流。"
+            echo "Check the Git output above first; on a conflict, merge locally, commit, then rerun this workflow."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "[Error] 上游同步未能完成。请查看上方 Git 输出；若为冲突请在本地解决后重跑。"
+          echo "[Error] The upstream sync could not be completed. See the Git output above; resolve conflicts locally and rerun."
+          exit 1

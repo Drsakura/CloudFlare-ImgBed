@@ -2,6 +2,7 @@ name: Upstream Sync
 
 permissions:
   contents: write
+  actions: write
   issues: write
 
 on:
@@ -31,10 +32,6 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          # Must not persist the default GITHUB_TOKEN in the git config: its auth
-          # header would take precedence over the UPSTREAM_SYNC_TOKEN URL that the
-          # sync action sets for `git push`, and the push would be rejected again.
-          persist-credentials: false
 
       - name: Check breaking update policy
         id: breaking_guard
@@ -48,19 +45,28 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          # The default GITHUB_TOKEN is a GitHub App token and is not allowed to push
-          # changes to .github/workflows/*. Upstream edits its workflow files regularly,
-          # so the push must use a personal access token that can update workflows:
-          # fine-grained: this repo, Contents + Workflows: Read and write
-          # classic: repo + workflow scopes
-          # Stored as the UPSTREAM_SYNC_TOKEN Actions secret.
-          target_repo_token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
-          test_mode: false
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Merge only the revision fetched and checked by the breaking update guard.
+          upstream_ref=refs/remotes/cloudflare-imgbed-upstream/main
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "Fork is already up to date."
+            exit 0
+          fi
+
+          git config user.name "GH Action - Upstream Sync"
+          git config user.email "action@github.com"
+          git log --oneline "HEAD..$upstream_ref"
+
+          if ! git merge --no-edit "$upstream_ref"; then
+            echo "::error::Upstream merge failed. Check the Git output above and resolve any conflicts before retrying."
+            git merge --abort || true
+            exit 1
+          fi
+
+          git push origin HEAD:main
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
@@ -68,9 +74,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
-      # No separate "Trigger Worker deploy" step: pushes made with UPSTREAM_SYNC_TOKEN
-      # are ordinary user pushes, so the `push` trigger of deploy-worker.yml fires on
-      # its own. Dispatching it again here would start a duplicate deployment.
+      - name: Trigger Worker deploy
+        if: steps.sync.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
 
       - name: Sync failure guidance
         if: failure() && steps.sync.outcome == 'failure'
@@ -78,21 +86,14 @@ jobs:
           {
             echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
             echo
-            echo "上游同步步骤未能完成。常见原因："
+            echo "上游同步步骤未能完成。若上游近期修改了 workflow 文件，GitHub 可能会暂停包含 workflow 变更的自动同步；也可能是当前 Fork 的 Actions 权限或同步权限发生了变化。"
             echo
-            echo "- 仓库没有配置 \`UPSTREAM_SYNC_TOKEN\` 密钥，或令牌已过期 / 缺少权限。该令牌需要能推送 workflow 文件（细粒度令牌：本仓库的 Contents 与 Workflows 读写；经典令牌：repo + workflow）。"
-            echo "- 上游修改了 workflow 文件，而当前使用的令牌无权更新它们。"
-            echo "- 与上游存在合并冲突。"
+            echo "The upstream synchronization step could not be completed. If the upstream workflow files changed recently, GitHub may pause automatic synchronization that includes workflow changes. The issue may also be related to Actions or synchronization permissions in this fork."
             echo
-            echo "The upstream synchronization step could not be completed. Common causes:"
+            echo "建议先在 GitHub 页面手动执行一次 **Sync fork**，确认 Actions 具有读写权限后，再重新运行本工作流。"
             echo
-            echo "- The \`UPSTREAM_SYNC_TOKEN\` secret is missing, expired, or lacks permissions. It must be allowed to push workflow files (fine-grained: Contents and Workflows read/write on this repository; classic: repo + workflow scopes)."
-            echo "- Upstream changed workflow files and the token in use cannot update them."
-            echo "- There is a merge conflict with upstream."
-            echo
-            echo "建议先确认上述令牌密钥，再在 GitHub 页面手动执行一次 **Sync fork** 或重新运行本工作流。"
-            echo "Please verify the token secret above, then use **Sync fork** on GitHub or rerun this workflow."
+            echo "Please manually use **Sync fork** on GitHub, confirm that Actions has read and write permissions, and then rerun this workflow."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。请检查 UPSTREAM_SYNC_TOKEN 密钥是否存在且具有 workflow 权限。"
-          echo "[Error] The upstream sync could not be completed. Check that the UPSTREAM_SYNC_TOKEN secret exists and can update workflow files."
+          echo "[Error] 上游同步未能完成。若上游近期修改了 workflow 文件，请先在 GitHub 页面手动执行一次 Sync Fork，然后重新运行本工作流。"
+          echo "[Error] The upstream sync could not be completed. If the upstream workflow files changed recently, manually run Sync Fork on GitHub and then rerun this workflow."
           exit 1
